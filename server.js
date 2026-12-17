@@ -722,10 +722,16 @@ async function processAIReply(aiReply, platform, senderId, userMessage, phoneNum
       cleanReply = `${cleanReply}\n\n${formLink}`;
     }
 
-    const summary = await summarizeConversation(senderId);
-    await notifyOwner(
-      `Platform: ${platform}\nCustomer: ${senderId}\n\n${summary}\n\nThey're ready to move forward. Check the leads dashboard for full details.`
-    );
+    // On WhatsApp the booking form is sent straight after this, and the owners are alerted when it is
+    // submitted (or by the 5-minute chat summary if it is not). Set ALERT_ON_WHATSAPP_BOOK_CALL=true
+    // to also alert here.
+    if (platform !== "WhatsApp" || process.env.ALERT_ON_WHATSAPP_BOOK_CALL === "true") {
+      const summary = await summarizeConversation(senderId);
+      await notifyOwnerLead(
+        `${platform}:${senderId}`,
+        `Platform: ${platform}\nCustomer: ${senderId}\n\n${summary}\n\nThey're ready to move forward. Check the leads dashboard for full details.`
+      );
+    }
   }
 
   return { cleanReply, shouldBookCall };
@@ -763,7 +769,8 @@ app.post("/book-session", express.urlencoded({ extended: true }), async (req, re
     service,
     notes: `${notes || ""}${datetime ? ` | Preferred: ${datetime}` : ""}`.trim(),
   });
-  await notifyOwner(
+  await notifyOwnerLead(
+    `${platform || "Web"}:${sender || phone || email || name}`,
     `Booking form submitted (${platform || "Web"})\nName: ${name}\nPhone: ${phone || "-"}\nEmail: ${email || "-"}\nService: ${service}\nPreferred: ${datetime || "-"}\nNotes: ${notes || "-"}`
   );
 
@@ -1504,6 +1511,29 @@ async function notifyOwner(summary) {
   }
 }
 
+// ====== One lead alert per patient ======
+// Lead alerts (booking requests, submitted forms) are sent as ONE "Human needed" message per
+// patient per 6 hours instead of one for every step of the chat. Payment claims are never limited.
+// Once your approved Meta templates are live (the Sheet script sends one for every booking),
+// set LEAD_FREE_TEXT_ALERTS=false on Render to receive only the template alert.
+const LEAD_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const leadAlertSent = new Map(); // customer key -> time of the last lead alert
+const formSubmittedAt = new Map(); // WhatsApp number -> time the booking form was submitted
+
+async function notifyOwnerLead(customerKey, summary) {
+  if (String(process.env.LEAD_FREE_TEXT_ALERTS || "true").toLowerCase() === "false") {
+    console.log(`Lead alert for ${customerKey} skipped (LEAD_FREE_TEXT_ALERTS=false, the template alert is used).`);
+    return;
+  }
+  const last = leadAlertSent.get(customerKey) || 0;
+  if (Date.now() - last < LEAD_ALERT_COOLDOWN_MS) {
+    console.log(`Lead alert for ${customerKey} skipped (one alert per patient was already sent).`);
+    return;
+  }
+  leadAlertSent.set(customerKey, Date.now());
+  await notifyOwner(summary);
+}
+
 // ====== Send the interactive booking Flow (form) to a customer ======
 async function sendQuoteFlow(to, phoneNumberId = PHONE_NUMBER_ID) {
   const url = `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`;
@@ -1527,7 +1557,7 @@ async function sendQuoteFlow(to, phoneNumberId = PHONE_NUMBER_ID) {
           parameters: {
             flow_message_version: "3",
             flow_id: QUOTE_FLOW_ID,
-            flow_cta: "Fill Form",
+            flow_cta: (process.env.FLOW_CTA_TEXT || "Book Appointment").slice(0, 20), // WhatsApp allows at most 20 characters
             flow_action: "navigate",
             flow_action_payload: { screen: "QUOTE_FORM" },
           },
@@ -1582,6 +1612,12 @@ function startInactivitySummaryTimer(senderId) {
   const timer = setTimeout(async () => {
     conversationTimers.delete(senderId);
     try {
+      const formAt = formSubmittedAt.get(senderId);
+      if (formAt && Date.now() - formAt < LEAD_ALERT_COOLDOWN_MS) {
+        console.log(`Patient ${senderId} already submitted the booking form. Skipping the chat summary.`);
+        leadDrafts.delete(senderId);
+        return;
+      }
       console.log(`Patient ${senderId} inactive for 5 minutes. Generating summary...`);
       const convo = await getConversation(senderId);
       const history = convo?.history || [];
@@ -1726,14 +1762,47 @@ async function handleWhatsApp(body) {
   if (message.type === "interactive" && message.interactive?.type === "nfm_reply") {
     const formData = JSON.parse(message.interactive.nfm_reply.response_json);
     console.log(`Form submitted by ${from}:`, JSON.stringify(formData));
+    // The form can name its fields differently (for example "preferred_date" or "appointment_time"),
+    // so look for the date, time, email and visit type by what the field name contains.
+    const usedKeys = new Set(["flow_token", "name", "phone", "service", "details"]);
+    const pickField = (exact, pattern) => {
+      for (const key of exact) {
+        if (formData[key] !== undefined && String(formData[key]).trim() !== "") { usedKeys.add(key); return String(formData[key]).trim(); }
+      }
+      for (const [key, value] of Object.entries(formData)) {
+        if (usedKeys.has(key)) continue;
+        if (pattern.test(key) && value !== undefined && value !== null && String(value).trim() !== "") {
+          usedKeys.add(key);
+          return String(value).trim();
+        }
+      }
+      return "";
+    };
+    const formEmail = pickField(["email"], /e-?mail/i);
+    const formDate = pickField(["date", "preferred_date", "appointment_date"], /date|day/i);
+    const formTime = pickField(["time", "preferred_time", "appointment_time"], /time|slot|hour/i);
+    const formMode = pickField(["mode", "visit_type"], /mode|visit|consultation_type|appointment_type/i);
+    // Anything else the form sends is kept in the notes so nothing is lost
+    const extraFields = Object.entries(formData)
+      .filter(([key, value]) => !usedKeys.has(key) && value !== undefined && value !== null && String(value).trim() !== "")
+      .map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`)
+      .join(" | ");
+    const formNotes = [formData.details, extraFields].filter(Boolean).join(" | ");
+
     await saveLead("WhatsApp", from, {
       name: formData.name,
       phone: formData.phone || from,
+      email: formEmail,
       service: formData.service,
-      notes: formData.details,
+      mode: formMode || undefined,
+      date: formDate,
+      time: formTime,
+      notes: formNotes,
     });
-    await notifyOwner(
-      `Form submitted on WhatsApp\nName: ${formData.name}\nPhone: ${formData.phone || from}\nService: ${formData.service}\nDetails: ${formData.details || "-"}`
+    formSubmittedAt.set(from, Date.now());
+    await notifyOwnerLead(
+      from,
+      `Form submitted on WhatsApp\nName: ${formData.name}\nPhone: ${formData.phone || from}\nEmail: ${formEmail || "-"}\nService: ${formData.service}\nPreferred: ${[formDate, formTime].filter(Boolean).join(" at ") || "-"}${formMode ? " (" + formMode + ")" : ""}\nDetails: ${formNotes || "-"}`
     );
     await sendWhatsAppMessage(from, "Thanks! We've got your details, our team will follow up shortly to confirm your appointment 🙏", receivingPhoneNumberId);
     return;
