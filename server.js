@@ -604,26 +604,69 @@ async function saveLeadToGoogleSheet(platform, senderId, leadData) {
 
     console.log(`[Google Sheet] Logging lead for ${senderId}:`, payload);
 
-    const response = await fetch(GOOGLE_SHEET_WEBHOOK_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const controller = new AbortController();
+    const sheetTimeout = setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch(GOOGLE_SHEET_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(sheetTimeout);
+    }
 
     const result = await response.text();
     console.log(`[Google Sheet] Response:`, result);
     if (/"status"\s*:\s*"error"/i.test(result)) {
       console.error("[Google Sheet] The Apps Script returned an error. Re-authorize it and redeploy a new version:", result);
+      return null;
+    }
+    // The sheet script can return the booking reference (e.g. {"status":"success","reference":"4827"})
+    try {
+      const parsed = JSON.parse(result);
+      const ref = parsed.reference || parsed.ref || parsed.booking_ref || parsed.bookingRef;
+      return ref ? String(ref) : null;
+    } catch (_) {
+      return null;
     }
   } catch (err) {
     console.error("[Google Sheet] Failed to log lead:", err.message);
+    return null;
   }
 }
 
+// Helpers for the patient booking confirmation message
+function prettyBookingDate(d) {
+  if (!d) return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d).trim());
+  if (!m) return String(d);
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return dt.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+}
+function prettyBookingTime(t) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || "").trim());
+  if (!m) return t ? String(t) : "";
+  let h = Number(m[1]);
+  const suffix = h >= 12 ? "PM" : "AM";
+  h = h % 12 || 12;
+  return `${h}:${m[2]} ${suffix}`;
+}
+
 // logToSheet: true only at the end of a chat (or a submitted form), so the sheet gets ONE clean row.
-async function saveLead(platform, senderId, leadData, { logToSheet = true } = {}) {
+async function saveLead(platform, senderId, leadData, { logToSheet = true, waitForSheet = false } = {}) {
+  let sheetRef = null;
   if (logToSheet) {
-    saveLeadToGoogleSheet(platform, senderId, leadData).catch((e) => console.error("[Google Sheet] error:", e.message));
+    if (waitForSheet) {
+      sheetRef = await saveLeadToGoogleSheet(platform, senderId, leadData).catch((e) => {
+        console.error("[Google Sheet] error:", e.message);
+        return null;
+      });
+    } else {
+      saveLeadToGoogleSheet(platform, senderId, leadData).catch((e) => console.error("[Google Sheet] error:", e.message));
+    }
   }
   const name = leadData.name && !/^prospective patient$/i.test(String(leadData.name)) ? String(leadData.name) : null;
   setProfile(senderId, { name, service: leadData.service, mode: leadData.mode });
@@ -641,6 +684,7 @@ async function saveLead(platform, senderId, leadData, { logToSheet = true } = {}
   });
   if (recentLeads.length > 200) recentLeads.length = 200;
   console.log(`Lead recorded for ${senderId}`);
+  return sheetRef;
 }
 
 // ====== Summarize a full conversation for the owner alert ======
@@ -1779,7 +1823,13 @@ async function handleWhatsApp(body) {
       return "";
     };
     const formEmail = pickField(["email"], /e-?mail/i);
-    const formDate = pickField(["date", "preferred_date", "appointment_date"], /date|day/i);
+    let formDate = pickField(["date", "preferred_date", "appointment_date"], /date|day/i);
+    // A Flow date picker can send a timestamp (in milliseconds or seconds) instead of YYYY-MM-DD.
+    // Turn it into YYYY-MM-DD in Lagos time so the Sheet shows a normal date.
+    if (/^\d{10,13}$/.test(formDate)) {
+      const ms = formDate.length <= 10 ? Number(formDate) * 1000 : Number(formDate);
+      formDate = new Date(ms + 60 * 60 * 1000).toISOString().slice(0, 10);
+    }
     const formTime = pickField(["time", "preferred_time", "appointment_time"], /time|slot|hour/i);
     const formMode = pickField(["mode", "visit_type"], /mode|visit|consultation_type|appointment_type/i);
     // Anything else the form sends is kept in the notes so nothing is lost
@@ -1789,7 +1839,7 @@ async function handleWhatsApp(body) {
       .join(" | ");
     const formNotes = [formData.details, extraFields].filter(Boolean).join(" | ");
 
-    await saveLead("WhatsApp", from, {
+    const bookingRef = await saveLead("WhatsApp", from, {
       name: formData.name,
       phone: formData.phone || from,
       email: formEmail,
@@ -1798,13 +1848,27 @@ async function handleWhatsApp(body) {
       date: formDate,
       time: formTime,
       notes: formNotes,
-    });
+    }, { waitForSheet: true });
     formSubmittedAt.set(from, Date.now());
     await notifyOwnerLead(
       from,
-      `Form submitted on WhatsApp\nName: ${formData.name}\nPhone: ${formData.phone || from}\nEmail: ${formEmail || "-"}\nService: ${formData.service}\nPreferred: ${[formDate, formTime].filter(Boolean).join(" at ") || "-"}${formMode ? " (" + formMode + ")" : ""}\nDetails: ${formNotes || "-"}`
+      `Form submitted on WhatsApp\nName: ${formData.name}\nPhone: ${formData.phone || from}\nEmail: ${formEmail || "-"}\nService: ${formData.service}\nPreferred: ${[formDate, formTime].filter(Boolean).join(" at ") || "-"}${formMode ? " (" + formMode + ")" : ""}\nDetails: ${formNotes || "-"}\nRef: ${bookingRef || "Pending"}`
     );
-    await sendWhatsAppMessage(from, "Thanks! We've got your details, our team will follow up shortly to confirm your appointment 🙏", receivingPhoneNumberId);
+    const firstName = String(formData.name || "").trim().split(/\s+/)[0];
+    const confirmLines = [
+      `Thank you${firstName ? ", " + firstName : ""}! Your booking request has been received ✅`,
+      bookingRef ? `\n*Booking reference: ${bookingRef}*` : "",
+      "",
+      formData.service ? `Service: ${formData.service}` : "",
+      formDate || formTime ? `Preferred slot: ${[prettyBookingDate(formDate), prettyBookingTime(formTime)].filter(Boolean).join(" at ")}` : "",
+      formMode ? `Visit type: ${formMode}` : "",
+      "",
+      "Our team will contact you shortly to confirm your appointment.",
+      bookingRef ? "Please quote your booking reference when you reply, confirm your slot or make payment." : "",
+      "🙏",
+    ];
+    const confirmText = confirmLines.filter((l, i, a) => l !== "" || (a[i - 1] !== "" && i !== 0)).join("\n").replace(/\n{3,}/g, "\n\n");
+    await sendWhatsAppMessage(from, confirmText, receivingPhoneNumberId);
     return;
   }
 
